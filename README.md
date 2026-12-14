@@ -16,11 +16,14 @@ This skill is the checklist I wish I'd had. Every rule below is there because br
 | Pose animation | `rotation_euler` keyframes, BEZIER interpolation |
 | Joint seams | Spheres at joints to fill gaps when rigid parts rotate |
 | Camera moves | Closed-form distance solve, not heuristic auto-framing |
+| Narrow sets | Corridor clamp so side/orbit cameras don't end up inside the wall |
 | Materials & lighting | Materialize a blockout for EEVEE rendering |
+| FX & culling | Why slash arcs and mist blow out the frame; per-shot character culling |
 | Duration alignment | Retime the whole timeline to match target length |
-| Handoff to AI video | R2V reference-driven redraw, with its API gotchas |
+| Handoff to AI video | Three H3 paths (AICG3D nodes / cloud API / native nodes), limits, prompt split |
 | Assembly | Normalize before concat |
 | Verification | The one hard metric that proves it moved |
+| Performance | Measured EEVEE vs Cycles on an integrated GPU |
 
 ## The one metric that matters
 
@@ -45,6 +48,12 @@ Bone parenting depends on an exact `matrix_parent_inverse`. Get it slightly wron
 
 **3. A blocky white model cannot be repainted into a photoreal human.**
 Downstream video models only add material — they don't fix proportions. If the output needs to look human, the first frame has to start photoreal. Use the blockout to lock motion, not appearance.
+
+**4. Clamping the camera's height is not enough — clamp its sideways position too.**
+In a 4.6 m wide alley, the closed-form solve pushed five of fourteen cameras inside the wall solids: pure black frames, no error. Rotate the camera back into the corridor around the subject, and apply that clamp to **every frame** of the move, not just the base position.
+
+**5. Turn off EEVEE Next raytracing on integrated GPUs.**
+5.5 s/frame with it, 2.0 s/frame without — a 14-shot film drops from two hours to 47 minutes, and the blockout looks the same. Cycles CPU measured 37.8 s/frame on the same machine: not an option without a discrete GPU.
 
 ## Install
 

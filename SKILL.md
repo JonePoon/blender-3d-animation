@@ -140,9 +140,13 @@ for fc in arm.animation_data.action.fcurves:
 ```
 h_fov = 2·atan(sensor_w/2 / lens)
 v_fov = 2·atan(tan(h_fov/2) · res_h/res_w)
-need  = max(bbox.x, bbox.y, bbox.z) · 0.9
+need  = max(ex, ey)            # 只取「相机自身屏幕平面」上的包围盒投影
 d     = (need/fill) / (2·tan(fov/2))
 ```
+
+**`need` 里不要放深度 `ez`。** 把包围盒的深度方向也算进去，会让 `need` 虚高、
+相机被推到很远，主体在画面里只剩几个像素。正确做法是把 bbox 投影到相机的
+right / up 两个轴上取 `max(ex, ey)`。
 
 相机朝向永远 lock 到主体中心：`(center - loc).to_track_quat('-Z','Y').to_euler()`。
 
@@ -153,6 +157,37 @@ d     = (need/fill) / (2·tan(fov/2))
 | 俯角太大 | 整帧纯黑 | `floor_z` 限制相机最低高度 |
 | 主体是「飞行轨迹并集」 | 相机退到 37 米，人变像素 | `bbox_frames: "last"` 按落点取景 |
 | 物体初始 scale 太小 | 主体在画面里几个像素 | 先确认 bbox 真实尺寸，别按"应该有"估 |
+| `need` 混进了深度 | 距离虚高、主体太小 | 只用屏幕平面投影 `max(ex, ey)` |
+
+## 3.5 窄场景的机位约束（走廊 / 巷子 / 电梯井）
+
+**只夹 `floor_z` 是不够的，侧面也会穿墙。**
+
+在 4.6 米宽的巷子里拍侧面跟拍、环绕、斜 45° 机位时，闭式解算出的距离会把相机
+推到墙体实心内部，**整帧纯黑**，而且不报错。实测 14 镜里有 5 镜中招。
+
+修法：给相机加一个「通道约束」——超限时绕主体**旋转**到通道内，保持距离不变：
+
+```python
+def clamp_to_corridor(p, center, floor_z, limit=1.85):
+    rel = p - center
+    if abs(rel.x) > limit:
+        horiz = math.hypot(rel.x, rel.y)
+        nx = limit * (1 if rel.x > 0 else -1)
+        ny = math.sqrt(max(horiz*horiz - nx*nx, 0.04)) * (1 if rel.y >= 0 else -1)
+        p.x, p.y = center.x + nx, center.y + ny
+    p.z = max(p.z, floor_z)
+    return p
+```
+
+三条配套纪律：
+
+1. **逐帧夹，不是只夹基准机位。** 运镜（`orbit`/`track`/`pan`）的每一帧位置都要过一遍
+   `clamp_to_corridor`，只夹 `solve()` 算出的基准点没用。
+2. **场景里的道具也要让路。** 机位被夹到 `|x| ≤ 1.85` 之后，贴墙道具的内沿必须 > 1.9，
+   否则空调外机、垃圾桶会正好挡死镜头（实测 S10 整镜被一台外机遮掉）。
+3. **窄场景里 `azimuth` 别超过 ±60°。** 超出后约束会把机位拉回侧前方，取景角度和你写的不一样，
+   不如一开始就把角度写小。
 
 ## 4. 材质灯光（确定性渲染）
 
@@ -163,6 +198,35 @@ d     = (need/fill) / (2·tan(fov/2))
 
 **EEVEE 没有 Z pass**。要深度图用 Mist pass（原生支持，参数按包围盒归一化），
 或材质覆盖（Geometry.Position → 到相机距离 → Map Range → Emission）。
+
+## 4.5 特效道具与镜头剔除
+
+**特效是白模里最容易翻车的东西**，因为它发光、面积大、还会动。
+
+| 症状 | 根因 | 修法 |
+|---|---|---|
+| 整屏白条 | 刀光弧做成了实心圆盘，挡在相机和主体之间 | 用沿弧排布的小方块带（`add_arc`），并且弧心放在**交手点**而不是相机前 |
+| 特写糊成大白球 | 用大球当雨雾 | 改成贴地极扁薄片（z 0.004）+ 低 alpha |
+| 远景里飘着别镜头的角色 | 没做逐镜剔除 | 见下 |
+| 特效在不该出现的镜头里闪 | 特效自身的显隐关键帧被镜头剔除覆盖了 | 特效的显隐由它自己的时间轴管，**不要**和角色剔除混在同一套逻辑里 |
+
+**逐镜角色剔除**（多角色必做）：每个镜头只保留该镜的主体，其余角色整段隐藏。
+用 `hide_render` + CONSTANT 插值，每个镜头起始帧打一个关键帧：
+
+```python
+for ob in character_meshes:
+    for s in shots:
+        hidden = not any(ob.name.startswith(p) for p in s["show"])
+        ob.hide_render = bool(hidden)
+        ob.keyframe_insert("hide_render", frame=s["frame_start"])
+    # 关键帧插值必须 CONSTANT，否则显隐会插值出半透明/闪烁
+```
+
+**坑**：想让某个零件在镜头里消失，用 `scale → 0.001`，不要用 `hide_render`。
+`hide_render` 的关键帧会和镜头剔除打架，导致 bbox 计算把它算进去、主体被推远。
+
+**坑**：判断"这个物体属于哪个角色"要用 `ob.name.startswith(prefix)`，
+不是 `prefix in subject_list`（后者是整串相等，`A_` 匹配不上 `["A_scabbard"]`）。
 
 ## 5. 导出
 
@@ -229,6 +293,67 @@ AICG3D_H3Loader
 
 实测：8/8 成功，125~181 秒/镜，动作构图全保住。
 
+### 同一件事的三条 H3 通路
+
+白模喂 H3 现在有三条路，**能力相同、交付方式不同**，别混着记：
+
+| 通路 | 形态 | 采样可控性 | 适合 |
+|---|---|---|---|
+| AICG3D 节点包 | 本地 ComfyUI 自定义节点 | ❌ 只能 steps + sampler | 批量稳定出片 |
+| MiniMax H3 云 API | `POST /v2/video_generation` | ❌ 完全黑盒 | 没有 GPU 机器、要省事 |
+| comfy-core 原生节点 | `MiniMaxH3ReferenceToVideo` + `ManualSigmas` | ✅ 任意 sigma 序列 | 追高遵循度（渐进采样） |
+
+**云 API**（实测请求体）：
+
+```
+POST {base}/v2/video_generation        Authorization: Bearer <key>
+{ "model": "MiniMax-H3",
+  "content": [
+    {"type": "text",      "text": "<prompt>"},
+    {"type": "image_url", "image_url": {"url": "..."}, "role": "reference_image"},
+    {"type": "video_url", "video_url": {"url": "..."}, "role": "reference_video"} ],
+  "resolution": "768p", "duration": 4, "ratio": "16:9", "aigc_watermark": false }
+→ {"task_id": "..."}    轮询 GET {base}/v2/query/video_generation/{task_id}
+```
+
+**原生节点链**（要自定义 sigma 就只能走这条，AICG3D 渲染节点没有 sigmas 输入）：
+
+```
+UNETLoader → CLIPLoader(type="minimax") → VAELoader ×2
+  → MiniMaxH3ReferenceToVideo(clip, vae, audio_vae,
+        ref_images.ref_image_0..6, ref_videos.ref_video_0..2,
+        ref_audios.ref_audio_0..2, prompt, width, height, length)
+  → BasicGuider / RandomNoise / KSamplerSelect / ManualSigmas
+  → SamplerCustomAdvanced → VAEDecode + VAEDecodeAudio → VHS_VideoCombine
+```
+
+### H3 硬限制（踩一次记一辈子）
+
+| 项 | 限制 | 后果 |
+|---|---|---|
+| 参考图片 | ≤ 9 张（原生节点只有 7 个槽） | 超出直接 400 |
+| 参考视频 | ≤ 3 个 | 超出 400 |
+| 参考音频 | ≤ 3 段；三类合计 ≤ 12 | 超出 400 |
+| 至少一个参考 | 图/视频/音频任一 | 全空 = 400 |
+| 时长 | **4–15 整数秒** | 白模 3 s 也得请求 4 s，生成后裁到 3 s |
+| prompt | ≤ 7000 字符 | 超出 400 |
+| 产出链接 | **24 小时过期** | 生成后必须立刻下载 |
+| 本地素材 | 服务端自己下载 | 本地路径读不到，必须先传公网无鉴权 URL |
+
+### 提示词必须点名分工
+
+H3 是多模态参考，**不点名它会把白模里的方块人当成角色本身**，给方块贴材质。
+
+```
+Video 1 是动作与运镜的唯一来源：完全沿用其走位、肢体动作、镜头运动、构图与节奏。
+Image 1 是角色 A 的唯一外观来源：只取面部、发型、服装；不要沿用 Video 1 里方块人的外形。
+【约束】人物比例写实、无文字水印、无多余肢体、画面不要出现方块人外观。
+```
+
+H3 没有独立的 negative 字段，负面词塞进 `【约束】`。
+
+**白模交出去之前必须满足**：clip 无 burn-in 字幕、满画幅无黑边、每镜 4–6 s、物体尺寸合理。
+
 ### 五个接口坑
 
 0. **R2V 会把白模的语义误解**。白模里 6 个 6 米宽的宝石方块，输出成了彩虹拖尾——
@@ -293,18 +418,38 @@ blender -b scene.blend -P script.py -- <args>
 **ffmpeg**：`-vsync` 已废弃，要改 `-fps_mode passthrough`。
 Windows 上如果 PATH 里没有，可以从 `imageio_ffmpeg` 包里找，或者直接装 ffmpeg 并加进 PATH。
 
+### ffmpeg 三个坑
+
+1. **PNG 序列的起点必须是 `0001`**。Blender 按**场景帧号**命名，S02 的第一帧叫 `0097.png`，
+   ffmpeg 的 `-i %04d.png` 只从 1 开始找，会报 `Could find no file or sequence`。
+   渲完先按镜头内顺序重编号，或者让渲染脚本用 `frame_start` 归零的相对帧号。
+2. **drawtext 里的 Windows 路径要转义冒号**（`C\:/Windows/Fonts/arial.ttf`），
+   否则 filter 解析直接报 `No option name near`。更稳的做法是文字走 `textfile=`。
+3. **直拼会花屏**。不同来源的片段 SPS/PPS/时基不一致，必须先各自归一化重编码再 concat。
+
 ## 耗时参考
 
-实测环境：集显（无独显），1344×768，20 采样。
+实测环境：集显（无独显，AMD 780M），1344×768。
 
 | 项 | 耗时 |
 |---|---|
-| 单帧 | 1~2 秒 |
-| 单镜 96 帧 | 1~2 分钟 |
-| 8 镜全量 | 8~10 分钟 |
-| 首末帧预览（8 镜） | 12 秒 |
+| 单帧（EEVEE，8 采样，关光追） | ~2.0 秒 |
+| 单帧（EEVEE，16 采样，开光追） | ~5.5 秒 |
+| 单帧（Cycles CPU，40 采样 + OIDN） | **~37.8 秒** |
+| 单镜 96 帧（EEVEE 关光追） | ~3.2 分钟 |
+| 14 镜 1392 帧全量（EEVEE 关光追） | ~47 分钟 |
+| 首末帧预览（14 镜，50% 分辨率） | ~1 分钟 |
 
-有独显会快很多（EEVEE 主要吃 GPU）。Cycles 在集显上非常慢，不建议。
+**没有独显就先关掉 EEVEE Next 的光追**：
+
+```python
+scene.eevee.use_raytracing = False
+scene.eevee.taa_render_samples = 8
+```
+
+实测开光追要 5.5 s/帧、关掉 2.0 s/帧，14 镜 1392 帧从 2 小时降到 47 分钟，
+而白模预演的画质差别肉眼看不出来。**Cycles 在集显上别碰**——实测 37.8 s/帧，
+1392 帧要 14 小时以上；有 NVIDIA 独显时再考虑。
 
 ## 一个完整项目的文件清单
 
